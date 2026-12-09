@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Restrict Users for WooCommerce
  * Description: Restrict selected WooCommerce customers from completing checkout while allowing normal browsing and cart use.
- * Version: 1.0.2
+ * Version: 1.0.3
  * Requires at least: 6.5
  * Requires PHP: 7.4
  * Author: Ben Dishler, CBT Hospitality Supplies
@@ -19,7 +19,8 @@ defined( 'ABSPATH' ) || exit;
 final class WCRU_Plugin {
 	const OPTION = 'wcru_settings';
 	const USERS_OPTION = 'wcru_restricted_user_ids';
-	const VERSION = '1.0.2';
+	const USER_FLAG = 'wcru_checkout_restricted';
+	const VERSION = '1.0.3';
 
 	private static $instance = null;
 
@@ -79,67 +80,47 @@ final class WCRU_Plugin {
 		return wp_parse_args( get_option( self::OPTION, array() ), self::defaults() );
 	}
 
-	private function restricted_user_ids() {
+	private function legacy_restricted_user_ids() {
 		$ids = get_option( self::USERS_OPTION, false );
 		if ( false === $ids ) {
 			$ids = $this->settings()['restricted_user_ids'];
 		}
-		return $this->normalize_user_ids( $ids );
-	}
-
-	private function normalize_user_ids( $ids ) {
 		return array_values( array_unique( array_filter( array_map( 'absint', (array) $ids ) ) ) );
 	}
 
-	/**
-	 * Apply the requested changes to the latest list. Retry if another request
-	 * changes the option between reading it and writing it.
-	 *
-	 * @return int|false Number of IDs changed, or false if the update failed.
-	 */
-	private function change_restricted_user_ids( $add_ids, $remove_ids ) {
+	private function restriction_meta_key() {
 		global $wpdb;
+		return $wpdb->get_blog_prefix() . self::USER_FLAG;
+	}
 
-		for ( $attempt = 0; $attempt < 5; ++$attempt ) {
-			$stored = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::USERS_OPTION ) );
-			if ( $wpdb->last_error ) {
-				return false;
-			}
-
-			$current = $this->normalize_user_ids( null === $stored ? $this->settings()['restricted_user_ids'] : maybe_unserialize( $stored ) );
-			$added   = array_diff( $add_ids, $current );
-			$removed = array_intersect( $remove_ids, $current );
-			$changed = count( $added ) + count( $removed );
-			if ( 0 === $changed ) {
-				return 0;
-			}
-
-			$updated = array_values( array_merge( array_diff( $current, $removed ), $added ) );
-			if ( null === $stored ) {
-				// The unique option name lets only one request initialize the list.
-				$result = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::USERS_OPTION, maybe_serialize( $updated ) ) );
-			} else {
-				$result = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s", maybe_serialize( $updated ), self::USERS_OPTION, $stored ) );
-			}
-
-			if ( false === $result ) {
-				return false;
-			}
-			if ( 1 === $result ) {
-				wp_cache_delete( 'alloptions', 'options' );
-				wp_cache_delete( 'notoptions', 'options' );
-				wp_cache_delete( self::USERS_OPTION, 'options' );
-				return $changed;
-			}
+	private function user_has_restriction( $user_id ) {
+		$flag = get_user_meta( $user_id, $this->restriction_meta_key(), true );
+		if ( '' !== $flag ) {
+			return '1' === $flag;
 		}
 
-		return false;
+		return in_array( $user_id, $this->legacy_restricted_user_ids(), true );
+	}
+
+	/** @return int|false 1 for a saved change, 0 if already set, false on failure. */
+	private function set_user_restriction( $user_id, $restricted ) {
+		if ( $this->user_has_restriction( $user_id ) === $restricted ) {
+			return 0;
+		}
+
+		// Keep an explicit removal so an older list cannot restore the restriction.
+		$flag = $restricted ? '1' : '0';
+		if ( update_user_option( $user_id, self::USER_FLAG, $flag ) ) {
+			return 1;
+		}
+
+		return $this->user_has_restriction( $user_id ) === $restricted ? 0 : false;
 	}
 
 	private function is_restricted( $user_id = 0 ) {
 		$settings = $this->settings();
 		$user_id  = $user_id ? absint( $user_id ) : get_current_user_id();
-		return ! empty( $settings['enabled'] ) && $user_id && in_array( $user_id, $this->restricted_user_ids(), true );
+		return ! empty( $settings['enabled'] ) && $user_id && $this->user_has_restriction( $user_id );
 	}
 
 	public function account_notice() {
@@ -326,17 +307,30 @@ final class WCRU_Plugin {
 			/* translators: %s: Comma-separated list of user IDs that were not found. */
 			$this->redirect_to_settings( sprintf( __( 'User IDs not found: %s.', 'restrict-users-for-woocommerce' ), implode( ', ', $invalid ) ), 'error' );
 		}
-		$added = $this->change_restricted_user_ids( $valid, array() );
-		if ( false === $added ) {
-			$this->redirect_to_settings( __( 'Could not save the restriction list. Please try again.', 'restrict-users-for-woocommerce' ), 'error' );
+		$added = 0;
+		$failed = array();
+		foreach ( $valid as $user_id ) {
+			$result = $this->set_user_restriction( $user_id, true );
+			if ( false === $result ) {
+				$failed[] = $user_id;
+			} else {
+				$added += $result;
+			}
 		}
 		/* translators: %d: Number of users added to the restriction list. */
-		$message = $added ? sprintf( _n( '%d user added to the restriction list.', '%d users added to the restriction list.', $added, 'restrict-users-for-woocommerce' ), $added ) : __( 'Those users are already in the restriction list.', 'restrict-users-for-woocommerce' );
+		$message = sprintf( _n( '%d user added to the restriction list.', '%d users added to the restriction list.', $added, 'restrict-users-for-woocommerce' ), $added );
+		if ( 0 === $added && empty( $failed ) ) {
+			$message = __( 'Those users are already in the restriction list.', 'restrict-users-for-woocommerce' );
+		}
 		if ( ! empty( $invalid ) ) {
 			/* translators: %s: Comma-separated list of user IDs that were not found. */
 			$message .= ' ' . sprintf( __( 'User IDs not found: %s.', 'restrict-users-for-woocommerce' ), implode( ', ', $invalid ) );
 		}
-		$this->redirect_to_settings( $message, $invalid ? 'warning' : 'success' );
+		if ( $failed ) {
+			/* translators: %s: Comma-separated list of user IDs whose restrictions could not be saved. */
+			$message .= ' ' . sprintf( __( 'Could not save restrictions for these user IDs. Please try again: %s.', 'restrict-users-for-woocommerce' ), implode( ', ', $failed ) );
+		}
+		$this->redirect_to_settings( $message, $failed ? 'error' : ( $invalid ? 'warning' : 'success' ) );
 	}
 
 	public function handle_remove_user() {
@@ -346,7 +340,7 @@ final class WCRU_Plugin {
 		if ( ! $user_id ) {
 			$this->redirect_to_settings( __( 'A positive whole-number user ID is required to remove a restriction.', 'restrict-users-for-woocommerce' ), 'error' );
 		}
-		$removed = $this->change_restricted_user_ids( array(), array( $user_id ) );
+		$removed = $this->set_user_restriction( $user_id, false );
 		if ( false === $removed ) {
 			$this->redirect_to_settings( __( 'Could not save the restriction list. Please try again.', 'restrict-users-for-woocommerce' ), 'error' );
 		}
@@ -367,17 +361,25 @@ final class WCRU_Plugin {
 			wp_die( esc_html__( 'You do not have permission to access this page.', 'restrict-users-for-woocommerce' ) );
 		}
 		$settings       = $this->settings();
-		$restricted_ids  = $this->restricted_user_ids();
-		$users           = array();
+		// This admin-only lookup finds users by the site's restriction flag.
+		$flagged_ids = get_users(
+			array(
+				'blog_id'    => 0,
+				'fields'     => 'ID',
+				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Filter by the specific site-scoped flag.
+				'meta_key'   => $this->restriction_meta_key(),
+				// phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Exclude cleared flags from the results.
+				'meta_value' => '1',
+			)
+		);
+		$restricted_ids = array_unique( array_merge( $this->legacy_restricted_user_ids(), $flagged_ids ) );
+		cache_users( $restricted_ids );
+		$restricted_rows = array();
 		foreach ( $restricted_ids as $user_id ) {
 			$user = get_userdata( $user_id );
-			if ( $user ) {
-				$users[] = $user;
+			if ( $user && $this->user_has_restriction( (int) $user_id ) ) {
+				$restricted_rows[] = $this->customer_data( $user );
 			}
-		}
-		$restricted_rows = array();
-		foreach ( $users as $user ) {
-			$restricted_rows[] = $this->customer_data( $user );
 		}
 
 		?>
