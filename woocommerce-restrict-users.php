@@ -39,10 +39,6 @@ final class WCRU_Plugin {
 		if ( false === get_option( self::OPTION, false ) ) {
 			add_option( self::OPTION, self::defaults() );
 		}
-		if ( false === get_option( self::USERS_OPTION, false ) ) {
-			$settings = wp_parse_args( get_option( self::OPTION, array() ), self::defaults() );
-			add_option( self::USERS_OPTION, array_values( array_unique( array_filter( array_map( 'absint', (array) $settings['restricted_user_ids'] ) ) ) ) );
-		}
 	}
 
 	public static function defaults() {
@@ -86,14 +82,58 @@ final class WCRU_Plugin {
 	private function restricted_user_ids() {
 		$ids = get_option( self::USERS_OPTION, false );
 		if ( false === $ids ) {
-			$ids = (array) $this->settings()['restricted_user_ids'];
-			add_option( self::USERS_OPTION, $ids );
+			$ids = $this->settings()['restricted_user_ids'];
 		}
+		return $this->normalize_user_ids( $ids );
+	}
+
+	private function normalize_user_ids( $ids ) {
 		return array_values( array_unique( array_filter( array_map( 'absint', (array) $ids ) ) ) );
 	}
 
-	private function update_restricted_user_ids( $user_ids ) {
-		update_option( self::USERS_OPTION, array_values( array_unique( array_filter( array_map( 'absint', (array) $user_ids ) ) ) ) );
+	/**
+	 * Apply the requested changes to the latest list. Retry if another request
+	 * changes the option between reading it and writing it.
+	 *
+	 * @return int|false Number of IDs changed, or false if the update failed.
+	 */
+	private function change_restricted_user_ids( $add_ids, $remove_ids ) {
+		global $wpdb;
+
+		for ( $attempt = 0; $attempt < 5; ++$attempt ) {
+			$stored = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::USERS_OPTION ) );
+			if ( $wpdb->last_error ) {
+				return false;
+			}
+
+			$current = $this->normalize_user_ids( null === $stored ? $this->settings()['restricted_user_ids'] : maybe_unserialize( $stored ) );
+			$added   = array_diff( $add_ids, $current );
+			$removed = array_intersect( $remove_ids, $current );
+			$changed = count( $added ) + count( $removed );
+			if ( 0 === $changed ) {
+				return 0;
+			}
+
+			$updated = array_values( array_merge( array_diff( $current, $removed ), $added ) );
+			if ( null === $stored ) {
+				// The unique option name lets only one request initialize the list.
+				$result = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::USERS_OPTION, maybe_serialize( $updated ) ) );
+			} else {
+				$result = $wpdb->query( $wpdb->prepare( "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s", maybe_serialize( $updated ), self::USERS_OPTION, $stored ) );
+			}
+
+			if ( false === $result ) {
+				return false;
+			}
+			if ( 1 === $result ) {
+				wp_cache_delete( 'alloptions', 'options' );
+				wp_cache_delete( 'notoptions', 'options' );
+				wp_cache_delete( self::USERS_OPTION, 'options' );
+				return $changed;
+			}
+		}
+
+		return false;
 	}
 
 	private function is_restricted( $user_id = 0 ) {
@@ -239,29 +279,57 @@ final class WCRU_Plugin {
 		$this->redirect_to_settings( $settings['enabled'] ? __( 'Checkout restrictions enabled.', 'restrict-users-for-woocommerce' ) : __( 'Checkout restrictions paused.', 'restrict-users-for-woocommerce' ) );
 	}
 
+	private function parse_user_id( $value ) {
+		if ( ! is_string( $value ) || ! preg_match( '/\A[0-9]+\z/', $value ) ) {
+			return 0;
+		}
+
+		$id = (int) $value;
+		return (string) $id === ltrim( $value, '0' ) ? $id : 0;
+	}
+
 	public function handle_add_users() {
 		$this->verify_management_permission();
 		check_admin_referer( 'wcru_add_users' );
-		$raw_ids = isset( $_POST['user_ids'] ) ? sanitize_text_field( wp_unslash( $_POST['user_ids'] ) ) : '';
-		$ids     = array_filter( array_unique( array_map( 'absint', preg_split( '/[\s,]+/', $raw_ids ) ) ) );
-		if ( empty( $ids ) ) {
+		$raw_ids = isset( $_POST['user_ids'] ) && is_string( $_POST['user_ids'] ) ? wp_unslash( $_POST['user_ids'] ) : '';
+		$tokens  = preg_split( '/[\s,]+/', $raw_ids, -1, PREG_SPLIT_NO_EMPTY );
+		if ( empty( $tokens ) ) {
 			$this->redirect_to_settings( __( 'Enter at least one valid user ID.', 'restrict-users-for-woocommerce' ), 'error' );
 		}
-		$restricted_ids = $this->restricted_user_ids();
-		$added = 0;
+
+		$ids = array();
+		$malformed = array();
+		foreach ( $tokens as $token ) {
+			$id = $this->parse_user_id( $token );
+			if ( $id ) {
+				$ids[] = $id;
+			} else {
+				$malformed[] = $token;
+			}
+		}
+		if ( $malformed ) {
+			/* translators: %s: Comma-separated list of malformed user IDs. */
+			$this->redirect_to_settings( sprintf( __( 'Enter positive whole-number user IDs. Invalid entries: %s.', 'restrict-users-for-woocommerce' ), implode( ', ', array_unique( $malformed ) ) ), 'error' );
+		}
+
+		$valid = array();
 		$invalid = array();
-		foreach ( $ids as $user_id ) {
+		foreach ( array_unique( $ids ) as $user_id ) {
 			$user = get_userdata( $user_id );
 			if ( ! $user ) {
 				$invalid[] = $user_id;
 				continue;
 			}
-			if ( ! in_array( $user_id, $restricted_ids, true ) ) {
-				$restricted_ids[] = $user_id;
-				++$added;
-			}
+			$valid[] = $user_id;
 		}
-		$this->update_restricted_user_ids( $restricted_ids );
+		if ( empty( $valid ) ) {
+			/* translators: %s: Comma-separated list of user IDs that were not found. */
+			$this->redirect_to_settings( sprintf( __( 'User IDs not found: %s.', 'restrict-users-for-woocommerce' ), implode( ', ', $invalid ) ), 'error' );
+		}
+		$added = $this->change_restricted_user_ids( $valid, array() );
+		if ( false === $added ) {
+			$this->redirect_to_settings( __( 'Could not save the restriction list. Please try again.', 'restrict-users-for-woocommerce' ), 'error' );
+		}
 		/* translators: %d: Number of users added to the restriction list. */
 		$message = $added ? sprintf( _n( '%d user added to the restriction list.', '%d users added to the restriction list.', $added, 'restrict-users-for-woocommerce' ), $added ) : __( 'Those users are already in the restriction list.', 'restrict-users-for-woocommerce' );
 		if ( ! empty( $invalid ) ) {
@@ -274,8 +342,14 @@ final class WCRU_Plugin {
 	public function handle_remove_user() {
 		$this->verify_management_permission();
 		check_admin_referer( 'wcru_remove_user' );
-		$user_id  = isset( $_POST['user_id'] ) ? absint( $_POST['user_id'] ) : 0;
-		$this->update_restricted_user_ids( array_diff( $this->restricted_user_ids(), array( $user_id ) ) );
+		$user_id = $this->parse_user_id( isset( $_POST['user_id'] ) ? wp_unslash( $_POST['user_id'] ) : '' );
+		if ( ! $user_id ) {
+			$this->redirect_to_settings( __( 'A positive whole-number user ID is required to remove a restriction.', 'restrict-users-for-woocommerce' ), 'error' );
+		}
+		$removed = $this->change_restricted_user_ids( array(), array( $user_id ) );
+		if ( false === $removed ) {
+			$this->redirect_to_settings( __( 'Could not save the restriction list. Please try again.', 'restrict-users-for-woocommerce' ), 'error' );
+		}
 		$this->redirect_to_settings( __( 'User removed from the restriction list.', 'restrict-users-for-woocommerce' ) );
 	}
 
@@ -306,11 +380,6 @@ final class WCRU_Plugin {
 			$restricted_rows[] = $this->customer_data( $user );
 		}
 
-		/* Remove stale IDs so this table always represents active restrictions only. */
-		$valid_ids = wp_list_pluck( $restricted_rows, 'id' );
-		if ( $restricted_ids !== $valid_ids ) {
-			$this->update_restricted_user_ids( $valid_ids );
-		}
 		?>
 <div class="wrap wcru-wrap">
     <div class="wcru-hero"><span class="dashicons dashicons-shield-alt"></span>
